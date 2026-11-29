@@ -41,7 +41,8 @@ internal object ScreenVoiceGuide {
     private const val TAG = "ScreenVoiceGuide"
     private val client = OkHttpClient.Builder().callTimeout(15, TimeUnit.SECONDS).build()
 
-    data class Answer(val speech: String, val target: RectF?, val needsImage: Boolean, val goal: String = "")
+    data class Answer(val speech: String, val target: RectF?, val needsImage: Boolean,
+        val goal: String = "", val audio: ByteArray? = null)
     class Unavailable(message: String) : IOException(message)
 
     @SuppressLint("MissingPermission")
@@ -186,6 +187,7 @@ internal object ScreenVoiceGuide {
         suspendCancellableCoroutine { result ->
             val complete = AtomicBoolean(false)
             val transcript = StringBuilder()
+            val spokenAudio = ByteArrayOutputStream()
             lateinit var session: GeminiLiveClient
             fun finish(answer: Answer? = null, error: String? = null) {
                 if (!complete.compareAndSet(false, true)) return
@@ -211,10 +213,7 @@ internal object ScreenVoiceGuide {
                         Nếu cần chỉ biểu tượng trong ảnh, gọi công cụ với regions gồm một khung tọa độ 0-1000.
                         Với giao dịch, xóa dữ liệu và quyền riêng tư, giải thích và để người dùng xác nhận."""
                     if (screenshot != null) session.rememberFrame(screenshot)
-                    if (!session.askText(instruction)) {
-                        finish(error = "Không gửi được ngữ cảnh màn hình.")
-                        return
-                    }
+                    if (!session.ask(instruction)) { finish(error = "Không gửi được ngữ cảnh màn hình."); return }
                     val chunkSize = 3200
                     for (offset in pcm.indices step chunkSize) {
                         if (!session.sendMicrophone(pcm.copyOfRange(offset, minOf(offset + chunkSize, pcm.size)))) {
@@ -229,7 +228,9 @@ internal object ScreenVoiceGuide {
                     transcript.clear()
                     transcript.append(text)
                 }
-                override fun onAudio(bytes: ByteArray) {}
+                override fun onAudio(bytes: ByteArray) {
+                    if (spokenAudio.size() + bytes.size <= 8 * 1024 * 1024) spokenAudio.write(bytes)
+                }
                 override fun onInterrupted() {}
                 override fun onFatal(message: String) { finish(error = message) }
                 override fun onHighlight(regions: List<RectF>, allowNoRegion: Boolean) {
@@ -238,7 +239,8 @@ internal object ScreenVoiceGuide {
                 override fun onTurnComplete() {
                     val speech = transcript.toString().trim()
                     if (speech.isBlank()) finish(error = "Gemini Live chưa trả lời bằng chữ.")
-                    else finish(Answer(speech.take(550), target, false, goal))
+                    else finish(Answer(speech.take(550), target, false, goal,
+                        spokenAudio.toByteArray().takeIf { it.isNotEmpty() }))
                 }
                 private var target: RectF? = null
             })

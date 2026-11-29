@@ -391,6 +391,34 @@ class ScreenTranslationService : Service() {
     }
 
     private suspend fun speakGuidance(id: Int, answer: ScreenVoiceGuide.Answer): Boolean {
+        answer.audio?.let { pcm ->
+            val recording = TranslationRecording(File(cacheDir, "guide-live-audio.wav"))
+            return try {
+                recording.append(pcm)
+                if (!recording.finish()) return false
+                val complete = CompletableDeferred<Boolean>()
+                val media = MediaPlayer()
+                fallbackPlayer = media
+                media.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                media.setDataSource(recording.file.absolutePath)
+                media.setOnPreparedListener {
+                    if (id != generation || closing) { complete.complete(false); return@setOnPreparedListener }
+                    answer.target?.let(::showHighlight)
+                    guideState = TranslationBubble.State.READING
+                    updateStatus("Đang nghe hướng dẫn…")
+                    runCatching { media.start() }.onFailure { complete.complete(false) }
+                }
+                media.setOnCompletionListener { complete.complete(true) }
+                media.setOnErrorListener { _, _, _ -> complete.complete(false); true }
+                media.prepareAsync()
+                withTimeoutOrNull(30_000) { complete.await() } == true
+            } finally {
+                fallbackPlayer?.release()
+                fallbackPlayer = null
+                recording.discard()
+            }
+        }
         val installed = packageManager.queryIntentServices(Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE), 0)
             .map { it.serviceInfo.packageName }.distinct()
         var defaultEngine: String? = null
