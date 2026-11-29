@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit
 
 /** Gemini native Live protocol: one stateful WebSocket, not repeated generateContent calls. */
 class GeminiLiveClient(private val apiKey: String, private val listener: Listener, private val transcriptLimit: Int = 8000) {
-    companion object { const val MODEL = "gemini-3.8-live"; private const val TAG = "GeminiLive" }
+    companion object { const val MODEL = "gemini-3.1-flash-live-preview"; private const val TAG = "GeminiLive" }
     interface Listener {
         fun onReady()
         fun onStatus(message: String)

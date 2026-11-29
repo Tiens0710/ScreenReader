@@ -22,6 +22,7 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -390,18 +391,47 @@ class ScreenTranslationService : Service() {
     }
 
     private suspend fun speakGuidance(id: Int, answer: ScreenVoiceGuide.Answer): Boolean {
+        val installed = packageManager.queryIntentServices(Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE), 0)
+            .map { it.serviceInfo.packageName }.distinct()
+        var defaultEngine: String? = null
+        val started = AtomicBoolean(false)
+        for (name in listOf(null) + installed) {
+            if (name != null && name == defaultEngine) continue
+            val successful = speakGuideWithEngine(id, answer, name, started) { defaultEngine = it }
+            if (successful || started.get()) return successful
+        }
+        return false
+    }
+
+    private suspend fun speakGuideWithEngine(
+        id: Int, answer: ScreenVoiceGuide.Answer, name: String?, started: AtomicBoolean,
+        onDefaultEngine: (String?) -> Unit,
+    ): Boolean {
         val initialized = CompletableDeferred<Int>()
-        val engine = TextToSpeech(this) { initialized.complete(it) }
+        val engine = TextToSpeech(this, { initialized.complete(it) }, name)
         guideSpeech = engine
         return try {
+            val status = withTimeoutOrNull(3_000) { initialized.await() }
+            if (name == null) onDefaultEngine(engine.defaultEngine)
+            if (status != TextToSpeech.SUCCESS) return false
+            val vietnamese = Locale.forLanguageTag("vi-VN")
+            val offline = engine.voices.orEmpty()
+                .filter { it.locale.language == "vi" && !it.isNetworkConnectionRequired &&
+                    TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features.orEmpty() }
+                .maxWithOrNull(compareBy({ it.locale == vietnamese }, { it.quality }))
+            if (offline == null || engine.setVoice(offline) != TextToSpeech.SUCCESS) {
+                if (engine.setLanguage(vietnamese) < TextToSpeech.LANG_AVAILABLE || engine.voice?.locale?.language != "vi") {
+                    android.util.Log.i("ScreenVoiceGuide", "Vietnamese voice unavailable (engine=${name ?: "default"})")
+                    return false
+                }
+            }
             withTimeoutOrNull(25_000) {
-                val vietnamese = Locale.forLanguageTag("vi-VN")
-                if (initialized.await() != TextToSpeech.SUCCESS ||
-                    engine.setLanguage(vietnamese) < TextToSpeech.LANG_AVAILABLE) return@withTimeoutOrNull false
                 engine.setSpeechRate(.90f)
                 val spoken = CompletableDeferred<Boolean>()
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
+                        started.set(true)
+                        android.util.Log.i("ScreenVoiceGuide", "Vietnamese playback started")
                         main.post {
                             if (id != generation || closing) return@post
                             answer.target?.let { showHighlight(it) }
@@ -409,9 +439,15 @@ class ScreenTranslationService : Service() {
                             updateStatus("Đang nghe hướng dẫn…")
                         }
                     }
-                    override fun onDone(utteranceId: String?) { spoken.complete(true) }
+                    override fun onDone(utteranceId: String?) {
+                        android.util.Log.i("ScreenVoiceGuide", "Vietnamese playback finished")
+                        spoken.complete(true)
+                    }
                     @Deprecated("Android callback")
-                    override fun onError(utteranceId: String?) { spoken.complete(false) }
+                    override fun onError(utteranceId: String?) {
+                        android.util.Log.w("ScreenVoiceGuide", "Vietnamese playback failed")
+                        spoken.complete(false)
+                    }
                 })
                 if (engine.speak(answer.speech, TextToSpeech.QUEUE_FLUSH, null, "guide-$id") == TextToSpeech.ERROR)
                     false else spoken.await()
